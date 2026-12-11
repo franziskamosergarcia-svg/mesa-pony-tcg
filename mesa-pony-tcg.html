@@ -1455,19 +1455,60 @@ function genCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; return Array.
 function peerId(code) { return 'mlptcg-mesa-' + code.toUpperCase(); }
 function needPeer() { if (typeof Peer === 'undefined') { alertBox('No se pudo cargar la librería de conexión (PeerJS). Revisa tu conexión a internet.'); return false; } return true; }
 function myInfo() { const d = curDeck(); return { name: ($('#myName').value || 'Jugador').slice(0, 24), deckName: d.name, deck: d.deck, valid: validate(d.deck).length === 0 }; }
+// ---- Relay transport: messages travel through the PeerJS signalling server (websocket on port 443),
+// so it works behind any NAT/firewall where direct WebRTC fails. Big messages are split into chunks.
+const RCH = 8000;
+function relayConn(peer, dst, handlers) {
+  const c = { open: true, dst, lastIn: Date.now(), parts: {}, q: [], seq: 0,
+    send(msg) {
+      const txt = JSON.stringify(msg); const id = (++c.seq) + '-' + Math.random().toString(36).slice(2, 6);
+      const n = Math.max(1, Math.ceil(txt.length / RCH));
+      for (let i = 0; i < n; i++) c.raw(JSON.stringify({ id, i, n, s: txt.slice(i * RCH, (i + 1) * RCH) }));
+    },
+    raw(str) {
+      const m = { type: 'CANDIDATE', dst: c.dst, payload: { candidate: { candidate: '', sdpMid: '0', sdpMLineIndex: 0, mlp: str }, type: 'data', connectionId: 'dc_mlprelay' } };
+      if (peer.disconnected || !peer.open) { c.q.push(m); return; }
+      try { peer.socket.send(m); } catch (e) { c.q.push(m); }
+    },
+    flush() { const q = c.q; c.q = []; for (const m of q) try { peer.socket.send(m); } catch (e) { c.q.push(m); } },
+    recv(str) {
+      c.lastIn = Date.now(); let p; try { p = JSON.parse(str); } catch (e) { return; }
+      const box = c.parts[p.id] || (c.parts[p.id] = []); box[p.i] = p.s;
+      if (box.filter(x => x != null).length < p.n) return; delete c.parts[p.id];
+      let msg; try { msg = JSON.parse(box.join('')); } catch (e) { return; }
+      if (msg.t === 'ping') return; if (msg.t === 'bye') { c.close(); return; }
+      handlers.data(msg);
+    },
+    close() { if (!c.open) return; c.open = false; clearInterval(c.tm); handlers.close(); }
+  };
+  c.tm = setInterval(() => { if (!c.open) return; c.send({ t: 'ping' }); if (Date.now() - c.lastIn > 25000) c.close(); }, 5000);
+  return c;
+}
+function relayListen(peer, fn) {
+  peer.socket.on('message', m => { const k = m && m.payload && m.payload.candidate; if (k && k.mlp) { fn(m.src, k.mlp); if (peer._lostMessages) peer._lostMessages.clear && peer._lostMessages.clear(); } });
+  peer.on('disconnected', () => { setTimeout(() => { try { if (!peer.destroyed && peer.disconnected) peer.reconnect(); } catch (e) { } }, 800); });
+  peer.on('open', () => { if (NET.conn && NET.conn.flush) NET.conn.flush(); });
+}
+window.addEventListener('pagehide', () => { try { if (NET.conn && NET.conn.open && NET.conn.raw) NET.conn.send({ t: 'bye' }); } catch (e) { } });
 function createRoom() {
   if (!needPeer()) return; const info = myInfo(); if (!info.valid) return alertBox('Tu mazo no es legal todavía. Ábrelo en «Mis mazos» para ver qué falta.');
   ls.set('mlpname', info.name); MODE = 'host'; MY = 0; LOBBY = { host: info, guest: null };
+  const onClose = () => { lobbyMsg('Tu rival se ha desconectado. Puede volver a entrar con el mismo código.'); if (!RUNNING) { LOBBY.guest = null; NET.conn = null; renderLobby(); } render(); };
   const tryOpen = (n) => {
-    NET.code = genCode(); NET.peer = new Peer(peerId(NET.code));
-    NET.peer.on('open', () => { renderLobby(); });
-    NET.peer.on('error', e => { if (e.type === 'unavailable-id' && n < 3) { NET.peer.destroy(); tryOpen(n + 1); } else lobbyMsg('Error de conexión: ' + e.type); });
-    NET.peer.on('connection', c => {
-      if (NET.conn && NET.conn.open && LOBBY.guest) { c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); }); return; }
-      NET.conn = c;
-      c.on('data', onHostMsg);
-      c.on('close', () => { lobbyMsg('Tu rival se ha desconectado. Puede volver a entrar con el mismo código.'); if (!RUNNING) { LOBBY.guest = null; renderLobby(); } render(); });
+    NET.code = genCode(); NET.peer = new Peer(peerId(NET.code)); let listening = false;
+    NET.peer.on('open', () => {
+      renderLobby();
+      if (listening) return; listening = true;
+      relayListen(NET.peer, (src, str) => {
+        if (!NET.conn || !NET.conn.open || NET.conn.dst !== src) {
+          if (NET.conn && NET.conn.open && LOBBY.guest && NET.conn.dst !== src && Date.now() - NET.conn.lastIn < 25000) { const x = relayConn(NET.peer, src, { data() { }, close() { } }); x.send({ t: 'full' }); x.close(); return; }
+          if (NET.conn && NET.conn.close) { NET.conn.open = false; clearInterval(NET.conn.tm); }
+          NET.conn = relayConn(NET.peer, src, { data: onHostMsg, close: onClose });
+        }
+        NET.conn.recv(str);
+      });
     });
+    NET.peer.on('error', e => { if (e.type === 'unavailable-id' && n < 3) { NET.peer.destroy(); tryOpen(n + 1); } else if (e.type !== 'peer-unavailable' && e.type !== 'network') lobbyMsg('Error de conexión: ' + e.type); });
   };
   tryOpen(0); show('lobby'); renderLobby();
 }
@@ -1475,16 +1516,19 @@ function joinRoom() {
   if (!needPeer()) return; const code = ($('#joinCode').value || '').trim().toUpperCase(); if (code.length < 4) return alertBox('Escribe el código de la sala.');
   const info = myInfo(); if (!info.valid) return alertBox('Tu mazo no es legal todavía. Ábrelo en «Mis mazos» para ver qué falta.');
   ls.set('mlpname', info.name); MODE = 'guest'; MY = 1; VIEW = 1; NET.code = code; LOBBY = { host: null, guest: info };
-  NET.peer = new Peer();
-  NET.peer.on('open', () => connectGuest());
-  NET.peer.on('error', e => lobbyMsg(e.type === 'peer-unavailable' ? 'No existe ninguna sala con ese código (o el anfitrión cerró la página).' : 'Error de conexión: ' + e.type));
+  NET.peer = new Peer(); let listening = false;
+  NET.peer.on('open', () => {
+    if (!listening) { listening = true; relayListen(NET.peer, (src, str) => { if (NET.conn && src === NET.conn.dst) NET.conn.recv(str); }); }
+    if (!NET.conn || !NET.conn.open) connectGuest();
+  });
+  NET.peer.on('error', e => { if (e.type === 'peer-unavailable') { if (!LOBBY.host) lobbyMsg('No existe ninguna sala con ese código (o el anfitrión cerró la página).'); } else if (e.type !== 'network') lobbyMsg('Error de conexión: ' + e.type); });
   show('lobby'); renderLobby(); lobbyMsg('Conectando…');
 }
 function connectGuest() {
-  NET.conn = NET.peer.connect(peerId(NET.code), { reliable: true });
-  NET.conn.on('open', () => { lobbyMsg(''); sendNet({ t: 'hello', info: LOBBY.guest }); });
-  NET.conn.on('data', onGuestMsg);
-  NET.conn.on('close', () => { lobbyMsg('Conexión perdida. Pulsa «Reconectar».'); $('#reconnect').hidden = false; render(); });
+  if (NET.conn && NET.conn.close) { NET.conn.open = false; clearInterval(NET.conn.tm); }
+  NET.conn = relayConn(NET.peer, peerId(NET.code), { data: onGuestMsg, close: () => { lobbyMsg('Conexión perdida. Pulsa «Reconectar».'); $('#reconnect').hidden = false; render(); } });
+  NET.conn.send({ t: 'hello', info: LOBBY.guest });
+  setTimeout(() => { if (!LOBBY.host && MODE === 'guest') lobbyMsg('La sala no responde. Revisa el código, y que tu amigo/a tenga la sala abierta.'); }, 9000);
 }
 function onHostMsg(msg) {
   if (!msg || !msg.t) return;
@@ -1497,7 +1541,7 @@ function onHostMsg(msg) {
 }
 function onGuestMsg(msg) {
   if (!msg || !msg.t) return;
-  if (msg.t === 'lobby') { LOBBY = msg.LOBBY; renderLobby(); }
+  if (msg.t === 'lobby') { LOBBY = msg.LOBBY; lobbyMsg(''); renderLobby(); }
   else if (msg.t === 'full') lobbyMsg('La sala ya tiene dos jugadores.');
   else if (msg.t === 'start') { RUNNING = true; show('game'); }
   else if (msg.t === 'state') { S = msg.S; if (!RUNNING) { RUNNING = true; show('game'); } render(); }
